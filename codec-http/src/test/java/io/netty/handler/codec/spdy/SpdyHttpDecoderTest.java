@@ -15,6 +15,7 @@
  */
 package io.netty.handler.codec.spdy;
 
+import io.netty.buffer.Unpooled;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.TooLongFrameException;
 import io.netty.handler.codec.http.DefaultHttpHeadersFactory;
@@ -25,7 +26,9 @@ import org.junit.jupiter.api.Test;
 import java.util.HashMap;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -105,5 +108,109 @@ public class SpdyHttpDecoderTest {
         ((FullHttpMessage) decoded).release();
 
         ch.finishAndReleaseAll();
+    }
+
+    /**
+     * A second non-final SYN_STREAM for a stream that already has a buffered message must not leak the
+     * previously buffered message.
+     */
+    @Test
+    public void testDuplicateSynStreamReleasesBufferedMessage() {
+        Map<Integer, FullHttpMessage> messageMap = new HashMap<Integer, FullHttpMessage>();
+        EmbeddedChannel ch = newChannel(8192, messageMap);
+
+        assertFalse(ch.writeInbound(newNonLastSynStream(1)));
+        FullHttpMessage first = messageMap.get(1);
+        assertNotNull(first);
+
+        assertFalse(ch.writeInbound(newNonLastSynStream(1)));
+        FullHttpMessage second = messageMap.get(1);
+        assertNotNull(second);
+        assertTrue(first != second);
+        assertEquals(0, first.refCnt());
+
+        assertFalse(ch.finishAndReleaseAll());
+        assertEquals(0, second.refCnt());
+    }
+
+    /**
+     * A RST_STREAM must release the message buffered for the reset stream.
+     */
+    @Test
+    public void testRstStreamReleasesBufferedMessage() {
+        Map<Integer, FullHttpMessage> messageMap = new HashMap<Integer, FullHttpMessage>();
+        EmbeddedChannel ch = newChannel(8192, messageMap);
+
+        assertFalse(ch.writeInbound(newNonLastSynStream(1)));
+        FullHttpMessage buffered = messageMap.get(1);
+        assertNotNull(buffered);
+
+        assertFalse(ch.writeInbound(new DefaultSpdyRstStreamFrame(1, SpdyStreamStatus.CANCEL)));
+        assertFalse(messageMap.containsKey(1));
+        assertEquals(0, buffered.refCnt());
+
+        assertFalse(ch.finishAndReleaseAll());
+    }
+
+    /**
+     * A DATA frame that pushes the buffered message over maxContentLength must release the buffered message.
+     */
+    @Test
+    public void testTooLongContentReleasesBufferedMessage() {
+        Map<Integer, FullHttpMessage> messageMap = new HashMap<Integer, FullHttpMessage>();
+        EmbeddedChannel ch = newChannel(16, messageMap);
+
+        assertFalse(ch.writeInbound(newNonLastSynStream(1)));
+        FullHttpMessage buffered = messageMap.get(1);
+        assertNotNull(buffered);
+
+        SpdyDataFrame data = new DefaultSpdyDataFrame(1, Unpooled.wrappedBuffer(new byte[32]));
+        assertThrows(TooLongFrameException.class, () -> ch.writeInbound(data));
+        assertFalse(messageMap.containsKey(1));
+        assertEquals(0, buffered.refCnt());
+        assertEquals(0, data.refCnt());
+
+        assertFalse(ch.finishAndReleaseAll());
+    }
+
+    /**
+     * Removing the decoder from the pipeline (without closing the channel) must release the buffered messages.
+     */
+    @Test
+    public void testHandlerRemovedReleasesBufferedMessages() {
+        Map<Integer, FullHttpMessage> messageMap = new HashMap<Integer, FullHttpMessage>();
+        EmbeddedChannel ch = newChannel(8192, messageMap);
+
+        assertFalse(ch.writeInbound(newNonLastSynStream(1)));
+        assertFalse(ch.writeInbound(newNonLastSynStream(3)));
+        FullHttpMessage first = messageMap.get(1);
+        FullHttpMessage second = messageMap.get(3);
+        assertNotNull(first);
+        assertNotNull(second);
+
+        ch.pipeline().remove(SpdyHttpDecoder.class);
+        assertTrue(ch.isActive());
+        assertTrue(messageMap.isEmpty());
+        assertEquals(0, first.refCnt());
+        assertEquals(0, second.refCnt());
+
+        assertFalse(ch.finishAndReleaseAll());
+    }
+
+    private static EmbeddedChannel newChannel(int maxContentLength, Map<Integer, FullHttpMessage> messageMap) {
+        return new EmbeddedChannel(
+                new SpdyHttpDecoder(SpdyVersion.SPDY_3_1, 8192, maxContentLength, messageMap,
+                        DefaultHttpHeadersFactory.headersFactory(), DefaultHttpHeadersFactory.trailersFactory()));
+    }
+
+    private static SpdySynStreamFrame newNonLastSynStream(int streamId) {
+        SpdySynStreamFrame synStream = new DefaultSpdySynStreamFrame(streamId, 0, (byte) 0);
+        synStream.setLast(false);
+        synStream.headers().set(":method", "POST");
+        synStream.headers().set(":path", "/");
+        synStream.headers().set(":version", "HTTP/1.1");
+        synStream.headers().set(":scheme", "https");
+        synStream.headers().set(":host", "netty.io");
+        return synStream;
     }
 }
